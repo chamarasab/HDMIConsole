@@ -25,6 +25,8 @@ final class DirectMetalVideoView: NSView {
     private let renderLock = NSLock()
 
     var sharpenEnabled: Bool = true
+    var fullRangeEnabled: Bool = true
+    var shadowLiftEnabled: Bool = true
     var vsyncEnabled: Bool = false {
         didSet {
             DispatchQueue.main.async { [weak self] in
@@ -56,6 +58,8 @@ final class DirectMetalVideoView: NSView {
         struct Uniforms {
             float2 scale;
             float sharpen;
+            float fullRange;
+            float shadowLift;
         };
 
         vertex VertexOut vertexShader(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]) {
@@ -77,9 +81,9 @@ final class DirectMetalVideoView: NSView {
             return out;
         }
 
-        inline float3 yuvToRgb(float y, float2 cbcrRaw) {
+        inline float3 yuvToRgb(float y, float2 cbcrRaw, float fullRange) {
             float2 cbcr = cbcrRaw - float2(0.5, 0.5);
-            float yAdj = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            float yAdj = fullRange > 0.5 ? y : (y - 16.0 / 255.0) * (255.0 / 219.0);
             float r = yAdj + 1.5748 * cbcr.y;
             float g = yAdj - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
             float b = yAdj + 1.8556 * cbcr.x;
@@ -93,16 +97,27 @@ final class DirectMetalVideoView: NSView {
             constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
             float yC = yTex.sample(s, in.texCoord).r;
             float2 cC = cbcrTex.sample(s, in.texCoord).rg;
-            float3 col = yuvToRgb(yC, cC);
+            float3 col = yuvToRgb(yC, cC, u.fullRange);
 
+            // Edge-aware Contrast-Adaptive Sharpening (avoids amplifying dark MJPEG blocks)
             if (u.sharpen > 0.01) {
                 float2 texel = 1.0 / float2(yTex.get_width(), yTex.get_height());
                 float yN = yTex.sample(s, in.texCoord + float2(0.0, -texel.y)).r;
                 float yS = yTex.sample(s, in.texCoord + float2(0.0,  texel.y)).r;
                 float yW = yTex.sample(s, in.texCoord + float2(-texel.x, 0.0)).r;
                 float yE = yTex.sample(s, in.texCoord + float2( texel.x, 0.0)).r;
+
+                float minY = min(yC, min(min(yN, yS), min(yW, yE)));
+                float maxY = max(yC, max(max(yN, yS), max(yW, yE)));
+                float contrast = maxY - minY;
+                // Only sharpen real edges; suppress flat/noisy dark blocks
+                float edgeMask = smoothstep(0.03, 0.18, contrast) * smoothstep(0.05, 0.20, yC);
                 float laplacian = 4.0 * yC - (yN + yS + yW + yE);
-                col = saturate(col + laplacian * u.sharpen);
+                col = saturate(col + laplacian * u.sharpen * edgeMask);
+            }
+
+            if (u.shadowLift > 0.01) {
+                col = pow(col, float3(1.0 / (1.0 + u.shadowLift)));
             }
             return float4(col, 1.0);
         }
@@ -188,6 +203,8 @@ final class DirectMetalVideoView: NSView {
         struct ShaderUniforms {
             var scale: SIMD2<Float>
             var sharpen: Float
+            var fullRange: Float
+            var shadowLift: Float
         }
 
         var scale = SIMD2<Float>(1.0, 1.0)
@@ -196,7 +213,12 @@ final class DirectMetalVideoView: NSView {
         } else {
             scale.y = viewAspect / vidAspect
         }
-        var uniforms = ShaderUniforms(scale: scale, sharpen: sharpenEnabled ? 0.35 : 0.0)
+        var uniforms = ShaderUniforms(
+            scale: scale,
+            sharpen: sharpenEnabled ? 0.35 : 0.0,
+            fullRange: fullRangeEnabled ? 1.0 : 0.0,
+            shadowLift: shadowLiftEnabled ? 0.08 : 0.0
+        )
 
         let rpd = MTLRenderPassDescriptor()
         rpd.colorAttachments[0].texture = drawable.texture
@@ -625,7 +647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2
                 ],
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 35_000_000,
+                    AVVideoAverageBitRateKey: 20_000_000,
                     AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
                     AVVideoMaxKeyFrameIntervalKey: 60,
                     AVVideoAllowFrameReorderingKey: false,
@@ -879,6 +901,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         case "s":
             toggleSharpenAction()
             return true
+        case "l":
+            toggleColorRangeAction()
+            return true
+        case "b":
+            toggleShadowLiftAction()
+            return true
         case "r":
             reconnectAction()
             return true
@@ -927,7 +955,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     @objc private func toggleSharpenAction() {
         videoView.sharpenEnabled.toggle()
-        showHUD(videoView.sharpenEnabled ? "Metal Sharpening ON" : "Metal Sharpening OFF")
+        showHUD(videoView.sharpenEnabled ? "Edge-Aware Sharpening ON" : "Edge-Aware Sharpening OFF")
+    }
+
+    @objc private func toggleColorRangeAction() {
+        videoView.fullRangeEnabled.toggle()
+        showHUD(videoView.fullRangeEnabled ? "Color Range: Full (0–255)" : "Color Range: Limited (16–235)")
+    }
+
+    @objc private func toggleShadowLiftAction() {
+        videoView.shadowLiftEnabled.toggle()
+        showHUD(videoView.shadowLiftEnabled ? "Shadow Boost ON" : "Shadow Boost OFF")
     }
 
     @objc private func reconnectAction() {
